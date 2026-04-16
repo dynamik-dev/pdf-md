@@ -52,3 +52,55 @@ def test_clean_text_sends_context(make_image):
     content = call_kwargs["messages"][0]["content"]
     assert "garbl3d t3xt" in content
     assert "Previous paragraph" in content
+
+
+from pdf2md.providers.openai import (
+    describe_image as oai_describe_image,
+    clean_text as oai_clean_text,
+)
+
+
+def test_openai_describe_image(make_image):
+    path = make_image(width=100, height=100, name="chart_oai.png")
+    mock_choice = MagicMock()
+    mock_choice.message.content = "Chart description"
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+    mock_response.usage = MagicMock(completion_tokens=40)
+
+    with patch("pdf2md.providers.openai.openai") as mock_sdk:
+        mock_client = MagicMock()
+        mock_sdk.OpenAI.return_value = mock_client
+        mock_client.chat.completions.create.return_value = mock_response
+
+        result, tokens = oai_describe_image(
+            path, prompt="Extract content", model="gpt-4o", max_tokens=1024,
+        )
+
+    assert result == "Chart description"
+    assert tokens == 40
+    call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["model"] == "gpt-4o"
+    content = call_kwargs["messages"][0]["content"]
+    assert content[0]["type"] == "image_url"
+    assert content[1]["type"] == "text"
+
+
+def test_openai_clean_text():
+    mock_choice = MagicMock()
+    mock_choice.message.content = "Cleaned text"
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+    mock_response.usage = MagicMock(completion_tokens=20)
+
+    with patch("pdf2md.providers.openai.openai") as mock_sdk:
+        mock_client = MagicMock()
+        mock_sdk.OpenAI.return_value = mock_client
+        mock_client.chat.completions.create.return_value = mock_response
+
+        result, tokens = oai_clean_text(
+            text="garbl3d", context="Some context.", model="gpt-4o", max_tokens=512,
+        )
+
+    assert result == "Cleaned text"
+    assert tokens == 20
