@@ -41,7 +41,6 @@ def augment(
 ) -> Document:
     """Augment document with LLM-extracted image content."""
     errors: list[dict] = []
-    total_input_tokens = 0
     total_output_tokens = 0
     llm_calls = 0
 
@@ -96,7 +95,7 @@ def _call_with_retry(
                 model=options.model,
                 max_tokens=options.max_image_tokens,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - provider SDKs raise varied exception types; retry wrapper must catch all
             wait = 2 ** attempt
             logger.warning(
                 "LLM call failed for %s (attempt %d/%d): %s",

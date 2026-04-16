@@ -62,5 +62,5 @@ def _color_diversity(img: Image.Image) -> int:
         quantized = img.quantize(colors=64)
         colors = quantized.getcolors(maxcolors=64)
         return len(colors) if colors else 0
-    except Exception:
+    except (OSError, ValueError):
         return 64

@@ -116,7 +116,7 @@ def test_augment_dry_run_collects_without_calling(make_image, capsys):
     assert "chart.png" in captured.out
 
 
-def test_augment_handles_provider_error(make_image):
+def test_augment_handles_provider_error(make_image, monkeypatch):
     path = make_image(width=100, height=100, name="chart.png")
     doc = Document(
         input_pdf=Path("test.pdf"),
@@ -130,6 +130,7 @@ def test_augment_handles_provider_error(make_image):
     provider.describe_image.side_effect = Exception("API error")
     opts = AugmentOptions(model="claude-sonnet-4-20250514", max_image_tokens=1024, image_mode="data-only")
 
+    monkeypatch.setattr("pdf2md.vision_pass.time.sleep", lambda _: None)
     result = augment(doc, provider, opts)
 
     assert result.images[0].extracted_content is None
