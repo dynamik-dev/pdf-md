@@ -8,18 +8,46 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 
-from pdf2md import rasterize
+from pdf2md import rasterize, url_guard
 
 logger = logging.getLogger(__name__)
 
-PAGE_PROMPT = (
-    "Convert this page to clean GitHub-flavored Markdown. "
-    "Preserve headings, lists, tables, and reading order. "
-    "For any figures or diagrams, emit an image placeholder of the form "
-    "`![<concise alt text describing the figure>](figure)` inline at the correct position. "
-    "Do not invent content. If the page is blank, output nothing. "
-    "Return only the Markdown, no commentary."
-)
+PAGE_PROMPT = """Convert this PDF page to clean GitHub-flavored Markdown.
+
+Rules — follow strictly:
+
+1. FIGURES: For any image, diagram, logo, chart, or photo, emit exactly
+   `![<concise alt text>](figure)`. The link target MUST be the literal
+   word "figure". Never invent a URL, filename, or path. No exceptions.
+
+2. TABLES: Use standard pipe tables. If the page has a dense grid with
+   many columns (e.g. a plan-comparison table with 6+ plans and many
+   attributes), break it into multiple smaller tables grouped by topic
+   (e.g. one for "Plan Overview", one for "Roaming", one for "Pricing"),
+   rather than one wide table with mismatched column counts. Every
+   table's separator row MUST have the same column count as its header.
+
+3. NO LATEX: Never emit math mode. Write plain characters — `✕` for
+   cross, `✓` for check, `x` for multiplication — not `$\\times$`,
+   `$\\checkmark$`, or any `$...$` construct.
+
+4. NO FABRICATION: Do not invent URLs, phone numbers, dates, prices,
+   or any content not visible on the page. If unsure, omit it.
+
+5. MINIMAL ESCAPING: Write `$50` (not `\\$50`), `**bold**` (not
+   `\\*\\*bold\\*\\*`), `5G+` (not `5G\\+`). Only escape when markdown
+   would otherwise interpret the character.
+
+6. HEADINGS: Use the headings printed on the page as they appear.
+   Don't add a "Page N" or document-title heading that isn't there.
+
+7. READING ORDER: Multi-column layouts read left column top-to-bottom,
+   then right column. Preserve the visual reading flow.
+
+8. BLANK: If the page is blank or only contains decorative chrome,
+   output nothing.
+
+Return only the Markdown — no commentary, no preamble, no code fence."""
 
 SENTINEL = None  # pushed into the queue to signal rasterizer is done
 
@@ -35,6 +63,9 @@ class VisionFirstOptions:
     vision_concurrency: int = 16
     requests_per_minute: int | None = None
     verbose: bool = False
+    cleanup: bool = False
+    cleanup_model: str | None = None
+    cleanup_max_tokens: int = 32000
 
 
 @dataclass
@@ -46,6 +77,11 @@ class RunStats:
     output_tokens: int = 0
     llm_calls: int = 0
     errors: list[dict] = field(default_factory=list)
+    cleanup_ran: bool = False
+    cleanup_input_tokens: int = 0
+    cleanup_output_tokens: int = 0
+    hallucinated_urls: int = 0
+    dropped_urls: int = 0
 
 
 def convert(
@@ -61,11 +97,66 @@ def convert(
 
     start = time.monotonic()
     asyncio.run(_run(pdf_path, pages_dir, provider, options, stats))
-    elapsed = time.monotonic() - start
 
-    _merge(pages_dir, output_dir / "document.md")
+    raw_path = output_dir / "document.raw.md"
+    _merge(pages_dir, raw_path)
+
+    all_expected_urls = _collect_all_urls(pages_dir)
+
+    final_path = output_dir / "document.md"
+    if options.cleanup and hasattr(provider, "clean_document"):
+        _run_cleanup(raw_path, final_path, provider, options, stats, all_expected_urls)
+    else:
+        final_path.write_text(raw_path.read_text())
+
+    elapsed = time.monotonic() - start
     _write_metadata(output_dir, stats, options, elapsed)
     return stats
+
+
+def _run_cleanup(
+    raw_path: Path,
+    final_path: Path,
+    provider: ModuleType,
+    options: VisionFirstOptions,
+    stats: RunStats,
+    expected_urls: list[str],
+) -> None:
+    model = options.cleanup_model or options.model
+    logger.info("running cleanup pass with %s", model)
+    try:
+        cleaned, in_tok, out_tok = provider.clean_document(
+            markdown=raw_path.read_text(),
+            model=model,
+            max_tokens=options.cleanup_max_tokens,
+        )
+        guarded, report = url_guard.neutralize(cleaned or "", expected_urls)
+        pre_audit = url_guard.audit(cleaned or "", expected_urls)
+        final_path.write_text(guarded)
+        stats.cleanup_ran = True
+        stats.cleanup_input_tokens = in_tok
+        stats.cleanup_output_tokens = out_tok
+        stats.hallucinated_urls += len(pre_audit.extra)
+        stats.dropped_urls += len(report.missing)
+        (raw_path.parent / "cleanup_urls_report.json").write_text(json.dumps({
+            "expected": report.expected,
+            "found_before_neutralize": pre_audit.found,
+            "hallucinated_neutralized": pre_audit.extra,
+            "missing_after_cleanup": report.missing,
+        }, indent=2))
+    except Exception as e:  # noqa: BLE001 - cleanup is best-effort; raw doc is preserved
+        logger.warning("cleanup pass failed (%s) — keeping raw merge", e)
+        stats.errors.append({"stage": "cleanup", "error": str(e)})
+        final_path.write_text(raw_path.read_text())
+
+
+def _collect_all_urls(pages_dir: Path) -> list[str]:
+    urls: set[str] = set()
+    for d in sorted(p for p in pages_dir.iterdir() if p.is_dir()):
+        urls_path = d / "urls.json"
+        if urls_path.exists():
+            urls.update(json.loads(urls_path.read_text()))
+    return sorted(urls)
 
 
 async def _run(
@@ -109,8 +200,12 @@ async def _rasterizer_stage(
         async with sem:
             page_dir = pages_dir / f"{i:04d}"
             png = page_dir / "page.png"
+            urls_path = page_dir / "urls.json"
             if not png.exists():
                 await asyncio.to_thread(rasterize.rasterize_page, pdf_path, i, png, options.dpi)
+            if not urls_path.exists():
+                urls = await asyncio.to_thread(rasterize.extract_page_urls, pdf_path, i)
+                urls_path.write_text(json.dumps(urls, indent=2))
             await queue.put(i)
 
     await asyncio.gather(*(one(i) for i in range(stats.pages_total)))
@@ -151,18 +246,42 @@ async def _vision_worker(
             continue
 
         markdown, in_tok, out_tok = result
-        md_path.write_text(markdown or "")
+
+        expected_urls = json.loads((page_dir / "urls.json").read_text())
+        guarded, report = url_guard.neutralize(markdown or "", expected_urls)
+
+        md_path.write_text(guarded)
         (page_dir / "usage.json").write_text(
             json.dumps({"input_tokens": in_tok, "output_tokens": out_tok}),
         )
+        (page_dir / "urls_report.json").write_text(json.dumps({
+            "expected": report.expected,
+            "found": report.found,
+            "missing": report.missing,
+            "extra_neutralized": report.expected,  # final output only has expected URLs
+            "hallucinated_count": len(url_guard.audit(markdown or "", expected_urls).extra),
+            "dropped_count": len(report.missing),
+        }, indent=2))
         stats.input_tokens += in_tok
         stats.output_tokens += out_tok
         stats.llm_calls += 1
         stats.pages_done += 1
+        stats.hallucinated_urls += len(url_guard.audit(markdown or "", expected_urls).extra)
+        stats.dropped_urls += len(report.missing)
         if options.verbose:
+            pre_audit = url_guard.audit(markdown or "", expected_urls)
+            extra_note = (
+                f", {len(pre_audit.extra)} hallucinated URLs neutralized"
+                if pre_audit.extra else ""
+            )
+            miss_note = (
+                f", {len(report.missing)} expected URL(s) missing"
+                if report.missing else ""
+            )
             logger.info(
-                "page %d done (%d in / %d out) [%d/%d]",
-                i, in_tok, out_tok, stats.pages_done, stats.pages_total,
+                "page %d done (%d in / %d out)%s%s [%d/%d]",
+                i, in_tok, out_tok, extra_note, miss_note,
+                stats.pages_done, stats.pages_total,
             )
 
 
@@ -234,5 +353,15 @@ def _write_metadata(
         "elapsed_seconds": round(elapsed, 1),
         "vision_concurrency": options.vision_concurrency,
         "requests_per_minute": options.requests_per_minute,
+        "cleanup": {
+            "ran": stats.cleanup_ran,
+            "model": options.cleanup_model or options.model if stats.cleanup_ran else None,
+            "input_tokens": stats.cleanup_input_tokens,
+            "output_tokens": stats.cleanup_output_tokens,
+        },
+        "url_guard": {
+            "hallucinated_urls_neutralized": stats.hallucinated_urls,
+            "dropped_urls": stats.dropped_urls,
+        },
     }
     (output_dir / "metadata.json").write_text(json.dumps(meta, indent=2))

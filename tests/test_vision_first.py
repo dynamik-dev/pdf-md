@@ -26,6 +26,18 @@ def small_pdf(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.fixture
+def pdf_with_url(tmp_path: Path) -> Path:
+    """Build a 1-page PDF with a visible URL in the text layer."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "See https://real.example/docs for details.")
+    path = tmp_path / "with_url.pdf"
+    doc.save(path)
+    doc.close()
+    return path
+
+
 def test_convert_writes_per_page_markdown_and_merges(small_pdf, tmp_path):
     out = tmp_path / "out"
 
@@ -107,6 +119,65 @@ def test_convert_records_errors_on_repeated_failure(small_pdf, tmp_path):
     assert len(stats.errors) == 3
     assert all(e["error"] == "failed after retries" for e in stats.errors)
     assert provider.describe_page.call_count == 3 * vision_first.MAX_RETRIES
+
+
+def test_url_guard_neutralizes_hallucinated_image_url(small_pdf, tmp_path):
+    out = tmp_path / "out"
+
+    def fake_describe_page(image_path, prompt, model, max_tokens):
+        page_num = image_path.parent.name
+        # model invents a URL instead of using `(figure)`
+        return (
+            f"# Page {page_num}\n\n"
+            "![fake header](https://i-made-this-up.example/x.png)\n",
+            50, 20,
+        )
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = fake_describe_page
+
+    opts = VisionFirstOptions(model="test-model", vision_concurrency=2)
+    stats = vision_first.convert(small_pdf, out, provider, opts)
+
+    assert stats.hallucinated_urls == 3
+    assert stats.dropped_urls == 0
+
+    for i in range(3):
+        page_dir = out / "pages" / f"{i:04d}"
+        md = (page_dir / "markdown.md").read_text()
+        assert "i-made-this-up.example" not in md
+        assert "![fake header](figure)" in md
+        report = json.loads((page_dir / "urls_report.json").read_text())
+        assert report["hallucinated_count"] == 1
+        assert report["expected"] == []
+
+    meta = json.loads((out / "metadata.json").read_text())
+    assert meta["url_guard"]["hallucinated_urls_neutralized"] == 3
+
+
+def test_url_guard_preserves_real_pdf_urls(pdf_with_url, tmp_path):
+    out = tmp_path / "out"
+
+    def fake_describe_page(image_path, prompt, model, max_tokens):
+        return (
+            "Reference: [docs](https://real.example/docs)\n"
+            "Also: [fake](https://not-in-pdf.example/evil)\n",
+            50, 20,
+        )
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = fake_describe_page
+
+    opts = VisionFirstOptions(model="test-model", vision_concurrency=1)
+    stats = vision_first.convert(pdf_with_url, out, provider, opts)
+
+    md = (out / "pages" / "0000" / "markdown.md").read_text()
+    # Real PDF URL preserved
+    assert "[docs](https://real.example/docs)" in md
+    # Hallucinated text link stripped to plain text
+    assert "not-in-pdf.example" not in md
+    assert "fake" in md
+    assert stats.hallucinated_urls == 1
 
 
 def test_convert_rpm_throttle_spaces_requests(small_pdf, tmp_path):

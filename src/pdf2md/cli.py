@@ -27,6 +27,8 @@ load_dotenv()
 @click.option("--max-page-tokens", type=int, default=4096, help="[vision] Max output tokens per page call")
 @click.option("--dpi", type=int, default=200, help="[vision] Rasterization DPI")
 @click.option("--rasterize-workers", type=int, default=4, help="[vision] Rasterization thread-pool workers")
+@click.option("--cleanup/--no-cleanup", default=False, help="[vision] Run a document-wide cleanup pass after per-page extraction")
+@click.option("--cleanup-model", type=str, default=None, help="[vision] Model for the cleanup pass (defaults to --llm-model)")
 @click.option("--concurrency", "max_concurrency", type=int, default=16, help="Max concurrent LLM calls")
 @click.option("--rpm", "requests_per_minute", type=int, default=None, help="Cap sustained LLM requests per minute")
 @click.option("--dry-run", is_flag=True, default=False, help="[marker] Show what would be sent to LLM, don't call")
@@ -44,6 +46,8 @@ def main(
     max_page_tokens: int,
     dpi: int,
     rasterize_workers: int,
+    cleanup: bool,
+    cleanup_model: str | None,
     max_concurrency: int,
     requests_per_minute: int | None,
     dry_run: bool,
@@ -65,6 +69,7 @@ def main(
         _run_vision(
             input_pdf, output_dir, llm_provider, llm_model,
             max_page_tokens, dpi, rasterize_workers,
+            cleanup, cleanup_model,
             max_concurrency, requests_per_minute, verbose,
         )
 
@@ -103,6 +108,7 @@ def _run_marker(
 def _run_vision(
     input_pdf, output_dir, llm_provider, llm_model,
     max_page_tokens, dpi, rasterize_workers,
+    cleanup, cleanup_model,
     max_concurrency, requests_per_minute, verbose,
 ) -> None:
     if verbose:
@@ -127,6 +133,8 @@ def _run_vision(
         vision_concurrency=max_concurrency,
         requests_per_minute=requests_per_minute,
         verbose=verbose,
+        cleanup=cleanup,
+        cleanup_model=cleanup_model,
     )
 
     stats = vision_first.convert(input_pdf, output_dir, provider, opts)
