@@ -32,6 +32,20 @@ def describe_image(
     image_path: Path, prompt: str, model: str, max_tokens: int,
 ) -> tuple[str, int]:
     """Send an image to OpenRouter for description. Returns (text, output_tokens)."""
+    text, _input, output = _call_with_image(image_path, prompt, model, max_tokens)
+    return text, output
+
+
+def describe_page(
+    image_path: Path, prompt: str, model: str, max_tokens: int,
+) -> tuple[str, int, int]:
+    """Send a full page image for markdown extraction. Returns (markdown, input_tokens, output_tokens)."""
+    return _call_with_image(image_path, prompt, model, max_tokens)
+
+
+def _call_with_image(
+    image_path: Path, prompt: str, model: str, max_tokens: int,
+) -> tuple[str, int, int]:
     image_data = base64.standard_b64encode(image_path.read_bytes()).decode("utf-8")
     data_url = f"data:{_media_type(image_path)};base64,{image_data}"
 
@@ -46,7 +60,12 @@ def describe_image(
             ],
         }],
     )
-    return response.choices[0].message.content, response.usage.completion_tokens
+    usage = response.usage
+    return (
+        response.choices[0].message.content,
+        getattr(usage, "prompt_tokens", 0) or 0,
+        getattr(usage, "completion_tokens", 0) or 0,
+    )
 
 
 def clean_text(
