@@ -21,11 +21,20 @@ def _media_type(path: Path) -> str:
     return MEDIA_TYPES.get(path.suffix.lower(), "image/png")
 
 
+_CLIENT: openai.OpenAI | None = None
+_CLIENT_KEY: str | None = None
+
+
 def _client() -> openai.OpenAI:
-    return openai.OpenAI(
-        api_key=os.environ.get("OPENROUTER_API_KEY"),
-        base_url=BASE_URL,
-    )
+    """Return a process-wide OpenAI client. Rebuilt only if the API key changes
+    (e.g. across tests), so the underlying httpx connection pool is reused
+    across every call — no TLS handshake per request at high concurrency."""
+    global _CLIENT, _CLIENT_KEY
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if _CLIENT is None or key != _CLIENT_KEY:
+        _CLIENT = openai.OpenAI(api_key=key, base_url=BASE_URL)
+        _CLIENT_KEY = key
+    return _CLIENT
 
 
 def describe_image(
