@@ -13,6 +13,7 @@ dependencies = [
     "anthropic",
     "openai",
     "click",
+    "python-dotenv",
 ]
 
 [project.optional-dependencies]

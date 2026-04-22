@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from types import ModuleType
 
 from pdf2md.models import Document, ImageInfo
@@ -34,37 +34,39 @@ class AugmentOptions:
     image_mode: str = "data-only"
     dry_run: bool = False
     confidence_threshold: float = 0.60
+    max_concurrency: int = 8
+    requests_per_minute: int | None = None
 
 
 def augment(
     document: Document, provider: ModuleType, options: AugmentOptions,
 ) -> Document:
     """Augment document with LLM-extracted image content."""
-    errors: list[dict] = []
-    total_output_tokens = 0
-    llm_calls = 0
-
+    targets: list[tuple[ImageInfo, str]] = []
     for img in document.images:
         if img.category == "decorative":
             continue
-
         if options.image_mode == "data-only" and img.category == "photo":
             continue
-
         prompt = DATA_BEARING_PROMPT if img.category == "data-bearing" else PHOTO_PROMPT
+        targets.append((img, prompt))
 
-        if options.dry_run:
+    if options.dry_run:
+        for img, prompt in targets:
             print(f"[dry-run] Would send {img.path.name} to LLM")
             print(f"  Category: {img.category}")
             print(f"  Prompt: {prompt[:80]}...")
             print(f"  Model: {options.model}")
             print(f"  Max tokens: {options.max_image_tokens}")
             print()
-            continue
+        return document
 
-        text, tokens = _call_with_retry(
-            provider, img, prompt, options, errors,
-        )
+    errors: list[dict] = []
+    results = asyncio.run(_run_concurrent(provider, targets, options, errors))
+
+    total_output_tokens = 0
+    llm_calls = 0
+    for (img, _prompt), (text, tokens) in zip(targets, results):
         if text is not None:
             img.extracted_content = text
             img.tokens_used = tokens
@@ -77,6 +79,47 @@ def augment(
     document.metadata["total_tokens"]["output"] += total_output_tokens
 
     return document
+
+
+async def _run_concurrent(
+    provider: ModuleType,
+    targets: list[tuple[ImageInfo, str]],
+    options: AugmentOptions,
+    errors: list[dict],
+) -> list[tuple[str | None, int]]:
+    concurrency = max(1, options.max_concurrency)
+    semaphore = asyncio.Semaphore(concurrency)
+    limiter = _RateLimiter(options.requests_per_minute)
+
+    async def _one(img: ImageInfo, prompt: str) -> tuple[str | None, int]:
+        async with semaphore:
+            await limiter.acquire()
+            return await asyncio.to_thread(
+                _call_with_retry, provider, img, prompt, options, errors,
+            )
+
+    return await asyncio.gather(*(_one(img, prompt) for img, prompt in targets))
+
+
+class _RateLimiter:
+    """Minimum-interval throttle. At N rpm, dispatches are spaced >= 60/N seconds apart."""
+
+    def __init__(self, rpm: int | None) -> None:
+        self.min_interval = 60.0 / rpm if rpm and rpm > 0 else 0.0
+        self._next_available = 0.0
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        if self.min_interval <= 0:
+            return
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            now = loop.time()
+            wait = self._next_available - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+                now = loop.time()
+            self._next_available = now + self.min_interval
 
 
 def _call_with_retry(

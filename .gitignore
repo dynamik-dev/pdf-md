@@ -28,3 +28,14 @@ htmlcov/
 
 # Editor
 .DS_Store
+
+# agentic-lint runtime state
+.agentic-lint/
+
+
+.input
+.output
+
+# Local env
+.env
+.env.local

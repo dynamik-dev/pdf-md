@@ -14,22 +14,26 @@ from pdf2md import vision_pass
 from pdf2md import stitcher
 from pdf2md.providers import anthropic as anthropic_provider
 from pdf2md.providers import openai as openai_provider
+from pdf2md.providers import openrouter as openrouter_provider
 
 logger = logging.getLogger(__name__)
 
 PROVIDERS = {
     "anthropic": anthropic_provider,
     "openai": openai_provider,
+    "openrouter": openrouter_provider,
 }
 
 DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-4-20250514",
     "openai": "gpt-4o",
+    "openrouter": "anthropic/claude-sonnet-4",
 }
 
 API_KEY_ENV_VARS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
 }
 
 
@@ -43,6 +47,8 @@ class ConvertOptions:
     max_image_tokens: int = 1024
     dry_run: bool = False
     verbose: bool = False
+    max_concurrency: int = 8
+    requests_per_minute: int | None = None
 
 
 def convert(pdf_path: Path, output_dir: Path, options: ConvertOptions) -> models.Document:
@@ -76,6 +82,8 @@ def convert(pdf_path: Path, output_dir: Path, options: ConvertOptions) -> models
         image_mode=options.image_mode,
         dry_run=options.dry_run,
         confidence_threshold=options.confidence_threshold,
+        max_concurrency=options.max_concurrency,
+        requests_per_minute=options.requests_per_minute,
     )
     doc = vision_pass.augment(doc, provider, augment_opts)
 
