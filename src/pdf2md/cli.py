@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -11,67 +12,188 @@ from dotenv import load_dotenv
 from pdf2md import pipeline, vision_first
 from pdf2md.pipeline import ConvertOptions, DEFAULT_MODELS, PROVIDERS, API_KEY_ENV_VARS
 
-load_dotenv()
+CONFIG_PATH = Path.home() / ".pdf2md.json"
+
+# Keys the config file is allowed to set. Must match the click option dest
+# names. Unknown keys are rejected so typos don't silently no-op.
+CONFIG_KEYS: set[str] = {
+    "output_dir",
+    "backend",
+    "no_llm",
+    "llm_provider",
+    "llm_model",
+    "confidence_threshold",
+    "image_mode",
+    "max_image_tokens",
+    "max_page_tokens",
+    "dpi",
+    "rasterize_workers",
+    "cleanup",
+    "cleanup_model",
+    "max_concurrency",
+    "requests_per_minute",
+    "dry_run",
+    "verbose",
+}
 
 
-@click.command()
+def _load_dotenv_cascade() -> None:
+    """Load .env from CWD (walking up) first, then fall back to ~/.env so API
+    keys work regardless of invocation directory."""
+    load_dotenv()
+    home_env = Path.home() / ".env"
+    if home_env.is_file():
+        load_dotenv(home_env, override=False)
+
+
+def _load_config_file() -> dict:
+    if not CONFIG_PATH.is_file():
+        return {}
+    try:
+        raw = json.loads(CONFIG_PATH.read_text())
+    except json.JSONDecodeError as e:
+        raise click.ClickException(
+            f"Invalid JSON in {CONFIG_PATH}: {e.msg} (line {e.lineno})",
+        )
+    if not isinstance(raw, dict):
+        raise click.ClickException(
+            f"{CONFIG_PATH} must contain a JSON object, got {type(raw).__name__}",
+        )
+    unknown = set(raw) - CONFIG_KEYS
+    if unknown:
+        raise click.ClickException(
+            f"Unknown keys in {CONFIG_PATH}: {sorted(unknown)}. "
+            f"Allowed: {sorted(CONFIG_KEYS)}",
+        )
+    return raw
+
+
+_load_dotenv_cascade()
+
+
+@click.group(invoke_without_command=True)
+@click.pass_context
+def cli(ctx: click.Context) -> None:
+    """Convert PDFs to markdown."""
+    if ctx.invoked_subcommand is None:
+        click.echo(ctx.get_help())
+
+
+@cli.command("convert")
 @click.argument("input_pdf", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("-o", "--output", "output_dir", type=click.Path(path_type=Path), default=Path("./output"), help="Output directory")
-@click.option("--backend", type=click.Choice(["marker", "vision"]), default="marker", envvar="PDF2MD_BACKEND", show_envvar=True, help="Pipeline backend: 'marker' (OCR + per-image vision) or 'vision' (rasterize + per-page vision)")
-@click.option("--no-llm", is_flag=True, default=False, help="[marker] Skip vision pass, marker-only")
-@click.option("--llm-provider", type=click.Choice(["anthropic", "openai", "openrouter"]), default="anthropic", envvar="LLM_PROVIDER", show_envvar=True, help="LLM provider")
+@click.option("-o", "--output", "output_dir", type=click.Path(path_type=Path), default=None, help="Output directory (default: ./output)")
+@click.option("--backend", type=click.Choice(["marker", "vision"]), default=None, envvar="PDF2MD_BACKEND", show_envvar=True, help="Pipeline backend: 'marker' (OCR + per-image vision) or 'vision' (rasterize + per-page vision)")
+@click.option("--no-llm", is_flag=True, default=None, help="[marker] Skip vision pass, marker-only")
+@click.option("--llm-provider", type=click.Choice(["anthropic", "openai", "openrouter"]), default=None, envvar="LLM_PROVIDER", show_envvar=True, help="LLM provider")
 @click.option("--llm-model", type=str, default=None, envvar="LLM_MODEL", show_envvar=True, help="Model override")
-@click.option("--confidence-threshold", type=float, default=0.60, help="[marker] Reprocess text below this score")
-@click.option("--image-mode", type=click.Choice(["all", "data-only", "none"]), default="data-only", help="[marker] Image processing mode")
-@click.option("--max-image-tokens", type=int, default=1024, help="[marker] Max output tokens per image call")
-@click.option("--max-page-tokens", type=int, default=4096, help="[vision] Max output tokens per page call")
-@click.option("--dpi", type=int, default=200, help="[vision] Rasterization DPI")
-@click.option("--rasterize-workers", type=int, default=4, help="[vision] Rasterization thread-pool workers")
-@click.option("--cleanup/--no-cleanup", default=False, help="[vision] Run a document-wide cleanup pass after per-page extraction")
-@click.option("--cleanup-model", type=str, default=None, help="[vision] Model for the cleanup pass (defaults to --llm-model)")
-@click.option("--concurrency", "max_concurrency", type=int, default=16, help="Max concurrent LLM calls")
+@click.option("--confidence-threshold", type=float, default=None, help="[marker] Reprocess text below this score")
+@click.option("--image-mode", type=click.Choice(["all", "data-only", "none"]), default=None, help="[marker] Image processing mode")
+@click.option("--max-image-tokens", type=int, default=None, help="[marker] Max output tokens per image call")
+@click.option("--max-page-tokens", type=int, default=None, help="[vision] Max output tokens per page call")
+@click.option("--dpi", type=int, default=None, help="[vision] Rasterization DPI")
+@click.option("--rasterize-workers", type=int, default=None, help="[vision] Rasterization thread-pool workers")
+@click.option("--cleanup/--no-cleanup", default=None, help="[vision] Run a document-wide cleanup pass after per-page extraction")
+@click.option("--cleanup-model", type=str, default=None, envvar="CLEANUP_MODEL", show_envvar=True, help="[vision] Model for the cleanup pass (defaults to --llm-model)")
+@click.option("--concurrency", "max_concurrency", type=int, default=None, help="Max concurrent LLM calls")
 @click.option("--rpm", "requests_per_minute", type=int, default=None, help="Cap sustained LLM requests per minute")
-@click.option("--dry-run", is_flag=True, default=False, help="[marker] Show what would be sent to LLM, don't call")
-@click.option("--verbose", is_flag=True, default=False, help="Log per-page / per-image progress")
-def main(
-    input_pdf: Path,
-    output_dir: Path,
-    backend: str,
-    no_llm: bool,
-    llm_provider: str,
-    llm_model: str | None,
-    confidence_threshold: float,
-    image_mode: str,
-    max_image_tokens: int,
-    max_page_tokens: int,
-    dpi: int,
-    rasterize_workers: int,
-    cleanup: bool,
-    cleanup_model: str | None,
-    max_concurrency: int,
-    requests_per_minute: int | None,
-    dry_run: bool,
-    verbose: bool,
-) -> None:
+@click.option("--dry-run", is_flag=True, default=None, help="[marker] Show what would be sent to LLM, don't call")
+@click.option("--verbose", is_flag=True, default=None, help="Log per-page / per-image progress")
+def convert_cmd(input_pdf: Path, **flags) -> None:
     """Convert a PDF to markdown.
+
+    Precedence: CLI flag > env var > ~/.pdf2md.json > built-in default.
 
     Two backends:
       marker — OCR + layout via Marker, then per-image vision LLM captions
       vision — rasterize each page, send to vision LLM for full-page markdown
     """
-    if backend == "marker":
-        _run_marker(
-            input_pdf, output_dir, no_llm, llm_provider, llm_model,
-            confidence_threshold, image_mode, max_image_tokens,
-            max_concurrency, requests_per_minute, dry_run, verbose,
-        )
+    defaults = {
+        "output_dir": Path("./output"),
+        "backend": "marker",
+        "no_llm": False,
+        "llm_provider": "anthropic",
+        "llm_model": None,
+        "confidence_threshold": 0.60,
+        "image_mode": "data-only",
+        "max_image_tokens": 1024,
+        "max_page_tokens": 4096,
+        "dpi": 200,
+        "rasterize_workers": 4,
+        "cleanup": False,
+        "cleanup_model": None,
+        "max_concurrency": 16,
+        "requests_per_minute": None,
+        "dry_run": False,
+        "verbose": False,
+    }
+    config = _load_config_file()
+    resolved: dict = {}
+    for key, default in defaults.items():
+        if flags.get(key) is not None:
+            resolved[key] = flags[key]
+        elif key in config:
+            resolved[key] = config[key]
+        else:
+            resolved[key] = default
+
+    if isinstance(resolved["output_dir"], str):
+        resolved["output_dir"] = Path(resolved["output_dir"])
+
+    if resolved["backend"] == "marker":
+        _run_marker(input_pdf, **{k: resolved[k] for k in (
+            "output_dir", "no_llm", "llm_provider", "llm_model",
+            "confidence_threshold", "image_mode", "max_image_tokens",
+            "max_concurrency", "requests_per_minute", "dry_run", "verbose",
+        )})
     else:
-        _run_vision(
-            input_pdf, output_dir, llm_provider, llm_model,
-            max_page_tokens, dpi, rasterize_workers,
-            cleanup, cleanup_model,
-            max_concurrency, requests_per_minute, verbose,
+        _run_vision(input_pdf, **{k: resolved[k] for k in (
+            "output_dir", "llm_provider", "llm_model",
+            "max_page_tokens", "dpi", "rasterize_workers",
+            "cleanup", "cleanup_model",
+            "max_concurrency", "requests_per_minute", "verbose",
+        )})
+
+
+@cli.group("config")
+def config_cmd() -> None:
+    """Manage ~/.pdf2md.json defaults."""
+
+
+@config_cmd.command("path")
+def config_path_cmd() -> None:
+    """Print the config file path."""
+    click.echo(str(CONFIG_PATH))
+
+
+@config_cmd.command("show")
+def config_show_cmd() -> None:
+    """Print the current config file contents (or indicate missing)."""
+    if not CONFIG_PATH.is_file():
+        click.echo(f"# no config at {CONFIG_PATH}")
+        return
+    click.echo(CONFIG_PATH.read_text().rstrip())
+
+
+@config_cmd.command("init")
+@click.option("--force", is_flag=True, help="Overwrite existing config")
+def config_init_cmd(force: bool) -> None:
+    """Write an example config to ~/.pdf2md.json."""
+    if CONFIG_PATH.exists() and not force:
+        raise click.ClickException(
+            f"{CONFIG_PATH} already exists. Use --force to overwrite.",
         )
+    sample = {
+        "backend": "vision",
+        "llm_provider": "openrouter",
+        "llm_model": "google/gemini-2.5-flash",
+        "cleanup": True,
+        "cleanup_model": "deepseek/deepseek-v3.2-exp",
+        "dpi": 200,
+        "max_concurrency": 16,
+        "verbose": False,
+    }
+    CONFIG_PATH.write_text(json.dumps(sample, indent=2) + "\n")
+    click.echo(f"Wrote {CONFIG_PATH}")
 
 
 def _run_marker(
@@ -148,3 +270,17 @@ def _run_vision(
         f"LLM calls: {stats.llm_calls}, "
         f"tokens: {stats.input_tokens} in / {stats.output_tokens} out",
     )
+
+
+# Backwards-compat: the old entry point was a bare `pdf2md <file>`. Keep that
+# form working by routing a path-looking first arg straight to `convert`.
+def main() -> None:
+    argv = sys.argv[1:]
+    known_subcommands = {"convert", "config"}
+    if argv and argv[0] not in known_subcommands and not argv[0].startswith("-"):
+        sys.argv = [sys.argv[0], "convert", *argv]
+    cli()
+
+
+if __name__ == "__main__":
+    main()

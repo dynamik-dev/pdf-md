@@ -35,7 +35,12 @@ htmlcov/
 
 .input
 .output
+output/
 
 # Local env
 .env
 .env.local
+
+# Planning / agent scratch
+docs/superpowers/
+.output.log
