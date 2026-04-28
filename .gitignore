@@ -31,6 +31,8 @@ htmlcov/
 
 # agentic-lint runtime state
 .agentic-lint/
+.bully/
+.bully.yml
 
 
 .input
