@@ -34,6 +34,8 @@ CONFIG_KEYS: set[str] = {
     "url_guard_enabled",
     "max_concurrency",
     "requests_per_minute",
+    "cleanup_concurrency",
+    "cleanup_rpm",
     "dry_run",
     "verbose",
 }
@@ -179,7 +181,23 @@ def cli(ctx: click.Context) -> None:
     "requests_per_minute",
     type=int,
     default=None,
-    help="Cap sustained LLM requests per minute",
+    help="Cap sustained LLM requests per minute (vision pass)",
+)
+@click.option(
+    "--cleanup-concurrency",
+    "cleanup_concurrency",
+    type=int,
+    default=None,
+    help="[vision] Max concurrent cleanup-section calls (default: 16)",
+)
+@click.option(
+    "--cleanup-rpm",
+    "cleanup_rpm",
+    type=int,
+    default=None,
+    envvar="CLEANUP_RPM",
+    show_envvar=True,
+    help="[vision] Cap sustained cleanup requests per minute",
 )
 @click.option(
     "--dry-run",
@@ -239,7 +257,7 @@ def convert_cmd(input_pdf: Path, fast: bool, raw: bool, **flags) -> None:
         "confidence_threshold": 0.60,
         "image_mode": "data-only",
         "max_image_tokens": 1024,
-        "max_page_tokens": 4096,
+        "max_page_tokens": 2200,
         "dpi": 200,
         "rasterize_workers": 4,
         "cleanup": True,
@@ -248,6 +266,8 @@ def convert_cmd(input_pdf: Path, fast: bool, raw: bool, **flags) -> None:
         "url_guard_enabled": True,
         "max_concurrency": 16,
         "requests_per_minute": None,
+        "cleanup_concurrency": 16,
+        "cleanup_rpm": None,
         "dry_run": False,
         "verbose": False,
     }
@@ -313,6 +333,8 @@ def convert_cmd(input_pdf: Path, fast: bool, raw: bool, **flags) -> None:
                     "url_guard_enabled",
                     "max_concurrency",
                     "requests_per_minute",
+                    "cleanup_concurrency",
+                    "cleanup_rpm",
                     "verbose",
                 )
             },
@@ -417,6 +439,8 @@ def _run_vision(
     url_guard_enabled,
     max_concurrency,
     requests_per_minute,
+    cleanup_concurrency,
+    cleanup_rpm,
     verbose,
 ) -> None:
     if verbose:
@@ -450,6 +474,8 @@ def _run_vision(
         verbose=verbose,
         cleanup=cleanup,
         cleanup_model=cleanup_model,
+        cleanup_concurrency=cleanup_concurrency,
+        cleanup_rpm=cleanup_rpm,
         crop_figures=crop_figures,
         url_guard_enabled=url_guard_enabled,
     )

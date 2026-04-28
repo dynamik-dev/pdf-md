@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -64,14 +65,17 @@ Rules — follow strictly:
    `\\*\\*bold\\*\\*`), `5G+` (not `5G\\+`). Only escape when markdown
    would otherwise interpret the character.
 
-6. HEADINGS: Any text that is visually presented as a heading on the
-   page (larger font, bold, distinct style, section number prefix, or
-   sitting alone above a block of body text) MUST be emitted as an ATX
-   heading with `#` characters. Pick the level from the visual hierarchy:
-   `#` for the most prominent title, `##` for major sections, `###` for
-   sub-sections. If a line on the page LOOKS like a heading, prefix it
-   with `#` — do not emit it as plain text. Don't add a "Page N" or
-   document-title heading that isn't visibly there.
+6. HEADINGS: Visible heading text MUST be emitted as an ATX heading.
+   Default to `##` for major sections and `###` for sub-sections.
+   Reserve `#` for the document's main title — typically the cover page
+   or a section that is unambiguously the top-level title of the whole
+   document. Most pages have NO `#` heading. A page may have many
+   `##`/`###` headings or none. If you are unsure between `#` and `##`,
+   pick `##`. Do not invent a "Page N" or document-title heading that
+   isn't visibly there. Do not promote a paragraph's first line to a
+   heading — only treat text as a heading when its visual style (larger
+   font, bold, distinct typography, section number prefix) clearly
+   distinguishes it from body text.
 
 7. READING ORDER: Multi-column layouts read left column top-to-bottom,
    then right column. Preserve the visual reading flow.
@@ -85,11 +89,17 @@ SENTINEL = None  # pushed into the queue to signal rasterizer is done
 
 MAX_RETRIES = 3
 
+# Status codes that indicate a permanent client-side problem (auth, billing,
+# bad request, model not found). Retrying just burns wall time and — on a
+# transient flake masquerading as 4xx — could amplify cost. 429 is excluded
+# because rate-limit retries with backoff are the whole point.
+_NON_RETRYABLE_STATUSES = frozenset({400, 401, 402, 403, 404})
+
 
 @dataclass
 class VisionFirstOptions:
     model: str
-    max_page_tokens: int = 4096
+    max_page_tokens: int = 2200
     dpi: int = 200
     rasterize_workers: int = 4
     vision_concurrency: int = 16
@@ -98,6 +108,8 @@ class VisionFirstOptions:
     cleanup: bool = False
     cleanup_model: str | None = None
     cleanup_max_tokens: int = 32000
+    cleanup_concurrency: int = 16
+    cleanup_rpm: int | None = None
     crop_figures: bool = True
     url_guard_enabled: bool = True
 
@@ -174,6 +186,55 @@ def convert(
     return stats
 
 
+_TOP_LEVEL_HEADING_RE = re.compile(r"^# ", re.MULTILINE)
+
+
+def _split_top_level_sections(markdown: str) -> list[str]:
+    """Split markdown on top-level `# ` boundaries.
+
+    Returns chunks each containing at most one top-level heading. Any
+    preamble before the first heading is its own chunk."""
+    matches = list(_TOP_LEVEL_HEADING_RE.finditer(markdown))
+    if not matches:
+        return [markdown] if markdown.strip() else []
+
+    chunks: list[str] = []
+    if matches[0].start() > 0:
+        preamble = markdown[: matches[0].start()]
+        if preamble.strip():
+            chunks.append(preamble)
+
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(markdown)
+        chunks.append(markdown[m.start() : end])
+
+    return chunks
+
+
+async def _clean_sections(
+    sections: list[str],
+    provider: ModuleType,
+    model: str,
+    max_tokens: int,
+    concurrency: int,
+    rpm: int | None,
+) -> list[tuple[str, int, int]]:
+    sem = asyncio.Semaphore(concurrency)
+    limiter = _RateLimiter(rpm)
+
+    async def one(text: str) -> tuple[str, int, int]:
+        async with sem:
+            await limiter.acquire()
+            return await asyncio.to_thread(
+                provider.clean_document,
+                markdown=text,
+                model=model,
+                max_tokens=max_tokens,
+            )
+
+    return await asyncio.gather(*[one(s) for s in sections])
+
+
 def _run_cleanup(
     raw_path: Path,
     final_path: Path,
@@ -183,14 +244,36 @@ def _run_cleanup(
     expected_urls: list[str],
 ) -> None:
     model = options.cleanup_model or options.model
-    logger.info("running cleanup pass with %s", model)
     raw_markdown = raw_path.read_text()
+    sections = _split_top_level_sections(raw_markdown)
     try:
-        cleaned, in_tok, out_tok = provider.clean_document(
-            markdown=raw_markdown,
-            model=model,
-            max_tokens=options.cleanup_max_tokens,
-        )
+        if len(sections) <= 1:
+            logger.info("running cleanup pass with %s (single chunk)", model)
+            cleaned, in_tok, out_tok = provider.clean_document(
+                markdown=raw_markdown,
+                model=model,
+                max_tokens=options.cleanup_max_tokens,
+            )
+        else:
+            logger.info(
+                "running cleanup pass with %s (%d sections in parallel)",
+                model,
+                len(sections),
+            )
+            results = asyncio.run(
+                _clean_sections(
+                    sections,
+                    provider,
+                    model,
+                    options.cleanup_max_tokens,
+                    min(options.cleanup_concurrency, len(sections)),
+                    options.cleanup_rpm,
+                )
+            )
+            cleaned = "\n\n".join((r[0] or "").rstrip() for r in results) + "\n"
+            in_tok = sum(r[1] for r in results)
+            out_tok = sum(r[2] for r in results)
+
         stats.cleanup_ran = True
         stats.cleanup_input_tokens = in_tok
         stats.cleanup_output_tokens = out_tok
@@ -504,13 +587,18 @@ def _call_page_with_retry(
                 max_tokens=options.max_page_tokens,
             )
         except Exception as e:  # noqa: BLE001 - provider SDKs raise varied exceptions
+            status = getattr(e, "status_code", None)
+            permanent = status in _NON_RETRYABLE_STATUSES
             logger.warning(
-                "vision call failed for %s (attempt %d/%d): %s",
+                "vision call failed for %s (attempt %d/%d)%s: %s",
                 image_path.name,
                 attempt + 1,
                 MAX_RETRIES,
+                f" [permanent {status}, not retrying]" if permanent else "",
                 e,
             )
+            if permanent:
+                return None
             if attempt < MAX_RETRIES - 1:
                 time.sleep(2**attempt)
     return None

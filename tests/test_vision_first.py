@@ -123,6 +123,29 @@ def test_convert_records_errors_on_repeated_failure(small_pdf, tmp_path):
     assert provider.describe_page.call_count == 3 * vision_first.MAX_RETRIES
 
 
+def test_convert_does_not_retry_on_permanent_status(small_pdf, tmp_path):
+    """4xx that indicates a permanent client problem (e.g. 402 insufficient
+    credits) must not be retried — burning 3x for a billing wall is wasteful
+    and on a real 5xx-as-4xx misclassification would amplify cost."""
+
+    class FakePermanentError(Exception):
+        def __init__(self, status_code: int, message: str) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    out = tmp_path / "out"
+    provider = MagicMock()
+    provider.describe_page.side_effect = FakePermanentError(402, "no credits")
+
+    opts = VisionFirstOptions(model="test-model", vision_concurrency=2)
+    stats = vision_first.convert(small_pdf, out, provider, opts)
+
+    assert stats.llm_calls == 0
+    assert len(stats.errors) == 3
+    # Exactly one attempt per page — no retries on permanent error.
+    assert provider.describe_page.call_count == 3
+
+
 def test_url_guard_neutralizes_hallucinated_image_url(small_pdf, tmp_path):
     out = tmp_path / "out"
 
@@ -609,3 +632,177 @@ def test_scrub_fig_tokens_no_match_returns_zero():
     out, count = figure_crop.scrub_fig_tokens(text)
     assert count == 0
     assert out == text
+
+
+def test_split_top_level_sections_no_headings():
+    assert vision_first._split_top_level_sections("just some prose") == [
+        "just some prose"
+    ]
+    assert vision_first._split_top_level_sections("") == []
+    assert vision_first._split_top_level_sections("   \n\n  ") == []
+
+
+def test_split_top_level_sections_single_heading():
+    md = "# Only Heading\n\nbody text.\n"
+    assert vision_first._split_top_level_sections(md) == [md]
+
+
+def test_split_top_level_sections_multiple_headings():
+    md = (
+        "preamble line\n\n"
+        "# Section A\n\nbody A\n\n"
+        "# Section B\n\nbody B\n\n"
+        "# Section C\n\nbody C\n"
+    )
+    sections = vision_first._split_top_level_sections(md)
+    assert len(sections) == 4
+    assert sections[0].startswith("preamble")
+    assert sections[1].startswith("# Section A")
+    assert sections[2].startswith("# Section B")
+    assert sections[3].startswith("# Section C")
+    assert "body A" in sections[1]
+    assert "body B" in sections[2]
+    assert "body C" in sections[3]
+
+
+def test_split_top_level_sections_ignores_subheadings():
+    md = "# Top\n\n## Sub\n\nbody\n\n### Subsub\n\nmore\n"
+    assert vision_first._split_top_level_sections(md) == [md]
+
+
+def test_cleanup_fans_out_per_top_level_section(small_pdf, tmp_path):
+    out = tmp_path / "out"
+
+    calls = []
+    lock = threading.Lock()
+
+    def fake_clean(markdown, model, max_tokens):
+        with lock:
+            calls.append(markdown)
+        return markdown.upper(), 10, 5
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = _cleanup_describe_page
+    provider.clean_document.side_effect = fake_clean
+
+    opts = VisionFirstOptions(model="test-model", vision_concurrency=2, cleanup=True)
+    stats = vision_first.convert(small_pdf, out, provider, opts)
+
+    assert stats.cleanup_ran is True
+    assert len(calls) == 3
+    assert all(c.startswith("# Page 000") for c in calls)
+    assert stats.cleanup_input_tokens == 30
+    assert stats.cleanup_output_tokens == 15
+
+
+def test_cleanup_falls_back_to_single_chunk_when_no_top_level_headings(
+    small_pdf, tmp_path
+):
+    out = tmp_path / "out"
+
+    def describe(image_path, prompt, model, max_tokens):
+        return ("plain prose with $50 fact, no headings.\n", 50, 20)
+
+    call_count = {"n": 0}
+
+    def fake_clean(markdown, model, max_tokens):
+        call_count["n"] += 1
+        return markdown, 10, 5
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = describe
+    provider.clean_document.side_effect = fake_clean
+
+    opts = VisionFirstOptions(model="test-model", vision_concurrency=2, cleanup=True)
+    vision_first.convert(small_pdf, out, provider, opts)
+
+    assert call_count["n"] == 1
+
+
+def test_cleanup_rpm_throttle_spaces_section_calls(small_pdf, tmp_path):
+    """Cleanup fan-out must respect cleanup_rpm so a 5000-section run can't
+    burst its provider faster than the configured cap."""
+    out = tmp_path / "out"
+    timestamps = []
+    lock = threading.Lock()
+
+    def fake_clean(markdown, model, max_tokens):
+        with lock:
+            timestamps.append(time.monotonic())
+        return markdown, 10, 5
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = _cleanup_describe_page
+    provider.clean_document.side_effect = fake_clean
+
+    # 3 sections (one per page) at 600 rpm => 0.1s min interval, span >= 0.18s.
+    opts = VisionFirstOptions(
+        model="test-model",
+        vision_concurrency=2,
+        cleanup=True,
+        cleanup_concurrency=8,
+        cleanup_rpm=600,
+    )
+    vision_first.convert(small_pdf, out, provider, opts)
+
+    assert len(timestamps) == 3
+    span = timestamps[-1] - timestamps[0]
+    assert span >= 0.18, f"expected >=0.18s span, got {span:.3f}s"
+
+
+def test_cleanup_concurrency_caps_in_flight_section_calls(small_pdf, tmp_path):
+    out = tmp_path / "out"
+    in_flight = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def fake_clean(markdown, model, max_tokens):
+        nonlocal in_flight, peak
+        with lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        time.sleep(0.05)
+        with lock:
+            in_flight -= 1
+        return markdown, 10, 5
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = _cleanup_describe_page
+    provider.clean_document.side_effect = fake_clean
+
+    opts = VisionFirstOptions(
+        model="test-model",
+        vision_concurrency=2,
+        cleanup=True,
+        cleanup_concurrency=1,
+    )
+    vision_first.convert(small_pdf, out, provider, opts)
+
+    assert peak == 1, f"expected peak 1 at concurrency=1, got {peak}"
+
+
+def test_cleanup_section_failure_rejects_entire_cleanup(small_pdf, tmp_path):
+    out = tmp_path / "out"
+
+    call_count = {"n": 0}
+
+    def fake_clean(markdown, model, max_tokens):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RuntimeError("section 2 failed")
+        return markdown, 10, 5
+
+    provider = MagicMock()
+    provider.describe_page.side_effect = _cleanup_describe_page
+    provider.clean_document.side_effect = fake_clean
+
+    opts = VisionFirstOptions(model="test-model", vision_concurrency=2, cleanup=True)
+    stats = vision_first.convert(small_pdf, out, provider, opts)
+
+    raw = (out / "document.raw.md").read_text()
+    final = (out / "document.md").read_text()
+    assert final == raw
+    assert any(
+        e.get("stage") == "cleanup" and "section 2 failed" in e.get("error", "")
+        for e in stats.errors
+    )
