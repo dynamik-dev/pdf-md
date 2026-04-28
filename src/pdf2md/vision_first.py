@@ -64,8 +64,14 @@ Rules — follow strictly:
    `\\*\\*bold\\*\\*`), `5G+` (not `5G\\+`). Only escape when markdown
    would otherwise interpret the character.
 
-6. HEADINGS: Use the headings printed on the page as they appear.
-   Don't add a "Page N" or document-title heading that isn't there.
+6. HEADINGS: Any text that is visually presented as a heading on the
+   page (larger font, bold, distinct style, section number prefix, or
+   sitting alone above a block of body text) MUST be emitted as an ATX
+   heading with `#` characters. Pick the level from the visual hierarchy:
+   `#` for the most prominent title, `##` for major sections, `###` for
+   sub-sections. If a line on the page LOOKS like a heading, prefix it
+   with `#` — do not emit it as plain text. Don't add a "Page N" or
+   document-title heading that isn't visibly there.
 
 7. READING ORDER: Multi-column layouts read left column top-to-bottom,
    then right column. Preserve the visual reading flow.
