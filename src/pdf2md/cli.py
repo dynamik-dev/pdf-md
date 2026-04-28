@@ -30,6 +30,8 @@ CONFIG_KEYS: set[str] = {
     "rasterize_workers",
     "cleanup",
     "cleanup_model",
+    "crop_figures",
+    "url_guard_enabled",
     "max_concurrency",
     "requests_per_minute",
     "dry_run",
@@ -80,38 +82,159 @@ def cli(ctx: click.Context) -> None:
 
 
 @cli.command("convert")
-@click.argument("input_pdf", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("-o", "--output", "output_dir", type=click.Path(path_type=Path), default=None, help="Output directory (default: ./output)")
-@click.option("--backend", type=click.Choice(["marker", "vision"]), default=None, envvar="PDF2MD_BACKEND", show_envvar=True, help="Pipeline backend: 'marker' (OCR + per-image vision) or 'vision' (rasterize + per-page vision)")
-@click.option("--no-llm", is_flag=True, default=None, help="[marker] Skip vision pass, marker-only")
-@click.option("--llm-provider", type=click.Choice(["anthropic", "openai", "openrouter"]), default=None, envvar="LLM_PROVIDER", show_envvar=True, help="LLM provider")
-@click.option("--llm-model", type=str, default=None, envvar="LLM_MODEL", show_envvar=True, help="Model override")
-@click.option("--confidence-threshold", type=float, default=None, help="[marker] Reprocess text below this score")
-@click.option("--image-mode", type=click.Choice(["all", "data-only", "none"]), default=None, help="[marker] Image processing mode")
-@click.option("--max-image-tokens", type=int, default=None, help="[marker] Max output tokens per image call")
-@click.option("--max-page-tokens", type=int, default=None, help="[vision] Max output tokens per page call")
+@click.argument(
+    "input_pdf", type=click.Path(exists=True, dir_okay=False, path_type=Path)
+)
+@click.option(
+    "-o",
+    "--output",
+    "output_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output directory (default: ./output)",
+)
+@click.option(
+    "--backend",
+    type=click.Choice(["marker", "vision"]),
+    default=None,
+    envvar="PDF2MD_BACKEND",
+    show_envvar=True,
+    help="Pipeline backend: 'marker' (OCR + per-image vision) or 'vision' (rasterize + per-page vision)",
+)
+@click.option(
+    "--no-llm",
+    is_flag=True,
+    default=None,
+    help="[marker] Skip vision pass, marker-only",
+)
+@click.option(
+    "--llm-provider",
+    type=click.Choice(["anthropic", "openai", "openrouter"]),
+    default=None,
+    envvar="LLM_PROVIDER",
+    show_envvar=True,
+    help="LLM provider",
+)
+@click.option(
+    "--llm-model",
+    type=str,
+    default=None,
+    envvar="LLM_MODEL",
+    show_envvar=True,
+    help="Model override",
+)
+@click.option(
+    "--confidence-threshold",
+    type=float,
+    default=None,
+    help="[marker] Reprocess text below this score",
+)
+@click.option(
+    "--image-mode",
+    type=click.Choice(["all", "data-only", "none"]),
+    default=None,
+    help="[marker] Image processing mode",
+)
+@click.option(
+    "--max-image-tokens",
+    type=int,
+    default=None,
+    help="[marker] Max output tokens per image call",
+)
+@click.option(
+    "--max-page-tokens",
+    type=int,
+    default=None,
+    help="[vision] Max output tokens per page call",
+)
 @click.option("--dpi", type=int, default=None, help="[vision] Rasterization DPI")
-@click.option("--rasterize-workers", type=int, default=None, help="[vision] Rasterization thread-pool workers")
-@click.option("--cleanup/--no-cleanup", default=None, help="[vision] Run a document-wide cleanup pass after per-page extraction")
-@click.option("--cleanup-model", type=str, default=None, envvar="CLEANUP_MODEL", show_envvar=True, help="[vision] Model for the cleanup pass (defaults to --llm-model)")
-@click.option("--concurrency", "max_concurrency", type=int, default=None, help="Max concurrent LLM calls")
-@click.option("--rpm", "requests_per_minute", type=int, default=None, help="Cap sustained LLM requests per minute")
-@click.option("--dry-run", is_flag=True, default=None, help="[marker] Show what would be sent to LLM, don't call")
-@click.option("--verbose", is_flag=True, default=None, help="Log per-page / per-image progress")
-def convert_cmd(input_pdf: Path, **flags) -> None:
+@click.option(
+    "--rasterize-workers",
+    type=int,
+    default=None,
+    help="[vision] Rasterization thread-pool workers",
+)
+@click.option(
+    "--cleanup/--no-cleanup",
+    default=None,
+    help="[vision] Run a document-wide cleanup pass after per-page extraction (default: on)",
+)
+@click.option(
+    "--cleanup-model",
+    type=str,
+    default=None,
+    envvar="CLEANUP_MODEL",
+    show_envvar=True,
+    help="[vision] Model for the cleanup pass (defaults to --llm-model)",
+)
+@click.option(
+    "--concurrency",
+    "max_concurrency",
+    type=int,
+    default=None,
+    help="Max concurrent LLM calls",
+)
+@click.option(
+    "--rpm",
+    "requests_per_minute",
+    type=int,
+    default=None,
+    help="Cap sustained LLM requests per minute",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=None,
+    help="[marker] Show what would be sent to LLM, don't call",
+)
+@click.option(
+    "--verbose", is_flag=True, default=None, help="Log per-page / per-image progress"
+)
+@click.option(
+    "--fast",
+    "fast",
+    is_flag=True,
+    default=False,
+    help="Skip the cleanup pass for lower latency / cost",
+)
+@click.option(
+    "--raw",
+    "raw",
+    is_flag=True,
+    default=False,
+    help="Emit minimally processed extraction (no cleanup, no FIG cropping, no URL guard)",
+)
+def convert_cmd(input_pdf: Path, fast: bool, raw: bool, **flags) -> None:
     """Convert a PDF to markdown.
 
-    Precedence: CLI flag > env var > ~/.pdf2md.json > built-in default.
+    Default: vision backend with readability cleanup — best output.
 
-    Two backends:
-      marker — OCR + layout via Marker, then per-image vision LLM captions
-      vision — rasterize each page, send to vision LLM for full-page markdown
+    \b
+    Escape hatches:
+      --fast   skip the cleanup pass for lower latency / cost
+      --raw    emit minimally processed extraction (debugging)
+
+    Advanced: --backend, --llm-provider, --llm-model, --cleanup/--no-cleanup,
+    and the rest remain available. Precedence: CLI flag > env var
+    > ~/.pdf2md.json > built-in default.
+
+    \b
+    Backends:
+      vision (default)  rasterize each page, send to vision LLM
+      marker            OCR + layout via Marker, then per-image vision captions
     """
+    if fast and raw:
+        raise click.UsageError("--fast and --raw are mutually exclusive.")
+    if fast and flags.get("cleanup") is True:
+        raise click.UsageError("--fast and --cleanup are mutually exclusive.")
+    if raw and flags.get("cleanup") is True:
+        raise click.UsageError("--raw and --cleanup are mutually exclusive.")
+
     defaults = {
         "output_dir": Path("./output"),
-        "backend": "marker",
+        "backend": "vision",
         "no_llm": False,
-        "llm_provider": "anthropic",
+        "llm_provider": "openrouter",
         "llm_model": None,
         "confidence_threshold": 0.60,
         "image_mode": "data-only",
@@ -119,8 +242,10 @@ def convert_cmd(input_pdf: Path, **flags) -> None:
         "max_page_tokens": 4096,
         "dpi": 200,
         "rasterize_workers": 4,
-        "cleanup": False,
+        "cleanup": True,
         "cleanup_model": None,
+        "crop_figures": True,
+        "url_guard_enabled": True,
         "max_concurrency": 16,
         "requests_per_minute": None,
         "dry_run": False,
@@ -139,19 +264,59 @@ def convert_cmd(input_pdf: Path, **flags) -> None:
     if isinstance(resolved["output_dir"], str):
         resolved["output_dir"] = Path(resolved["output_dir"])
 
+    if fast:
+        resolved["backend"] = "vision"
+        resolved["cleanup"] = False
+        click.echo("Fast mode: skipping cleanup pass.")
+    elif raw:
+        resolved["backend"] = "vision"
+        resolved["cleanup"] = False
+        resolved["crop_figures"] = False
+        resolved["url_guard_enabled"] = False
+        click.echo("Raw mode: skipping cleanup, figure cropping, and URL guarding.")
+
     if resolved["backend"] == "marker":
-        _run_marker(input_pdf, **{k: resolved[k] for k in (
-            "output_dir", "no_llm", "llm_provider", "llm_model",
-            "confidence_threshold", "image_mode", "max_image_tokens",
-            "max_concurrency", "requests_per_minute", "dry_run", "verbose",
-        )})
+        _run_marker(
+            input_pdf,
+            **{
+                k: resolved[k]
+                for k in (
+                    "output_dir",
+                    "no_llm",
+                    "llm_provider",
+                    "llm_model",
+                    "confidence_threshold",
+                    "image_mode",
+                    "max_image_tokens",
+                    "max_concurrency",
+                    "requests_per_minute",
+                    "dry_run",
+                    "verbose",
+                )
+            },
+        )
     else:
-        _run_vision(input_pdf, **{k: resolved[k] for k in (
-            "output_dir", "llm_provider", "llm_model",
-            "max_page_tokens", "dpi", "rasterize_workers",
-            "cleanup", "cleanup_model",
-            "max_concurrency", "requests_per_minute", "verbose",
-        )})
+        _run_vision(
+            input_pdf,
+            **{
+                k: resolved[k]
+                for k in (
+                    "output_dir",
+                    "llm_provider",
+                    "llm_model",
+                    "max_page_tokens",
+                    "dpi",
+                    "rasterize_workers",
+                    "cleanup",
+                    "cleanup_model",
+                    "crop_figures",
+                    "url_guard_enabled",
+                    "max_concurrency",
+                    "requests_per_minute",
+                    "verbose",
+                )
+            },
+        )
 
 
 @cli.group("config")
@@ -197,9 +362,18 @@ def config_init_cmd(force: bool) -> None:
 
 
 def _run_marker(
-    input_pdf, output_dir, no_llm, llm_provider, llm_model,
-    confidence_threshold, image_mode, max_image_tokens,
-    max_concurrency, requests_per_minute, dry_run, verbose,
+    input_pdf,
+    output_dir,
+    no_llm,
+    llm_provider,
+    llm_model,
+    confidence_threshold,
+    image_mode,
+    max_image_tokens,
+    max_concurrency,
+    requests_per_minute,
+    dry_run,
+    verbose,
 ) -> None:
     opts = ConvertOptions(
         no_llm=no_llm,
@@ -224,26 +398,45 @@ def _run_marker(
         click.echo(f"Images: {classified}")
     if doc.metadata.get("llm_calls"):
         tokens = doc.metadata.get("total_tokens", {})
-        click.echo(f"LLM calls: {doc.metadata['llm_calls']}, tokens: {tokens.get('output', 0)} output")
+        click.echo(
+            f"LLM calls: {doc.metadata['llm_calls']}, tokens: {tokens.get('output', 0)} output"
+        )
 
 
 def _run_vision(
-    input_pdf, output_dir, llm_provider, llm_model,
-    max_page_tokens, dpi, rasterize_workers,
-    cleanup, cleanup_model,
-    max_concurrency, requests_per_minute, verbose,
+    input_pdf,
+    output_dir,
+    llm_provider,
+    llm_model,
+    max_page_tokens,
+    dpi,
+    rasterize_workers,
+    cleanup,
+    cleanup_model,
+    crop_figures,
+    url_guard_enabled,
+    max_concurrency,
+    requests_per_minute,
+    verbose,
 ) -> None:
     if verbose:
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        )
 
     env_var = API_KEY_ENV_VARS.get(llm_provider)
     if env_var and not os.environ.get(env_var):
-        click.echo(f"Error: {env_var} is required for provider '{llm_provider}'.", err=True)
+        click.echo(
+            f"Error: {env_var} is required for provider '{llm_provider}'.", err=True
+        )
         sys.exit(1)
 
     provider = PROVIDERS[llm_provider]
     if not hasattr(provider, "describe_page"):
-        click.echo(f"Error: provider '{llm_provider}' does not yet support vision-first backend.", err=True)
+        click.echo(
+            f"Error: provider '{llm_provider}' does not yet support vision-first backend.",
+            err=True,
+        )
         sys.exit(1)
 
     model = llm_model or DEFAULT_MODELS.get(llm_provider)
@@ -257,6 +450,8 @@ def _run_vision(
         verbose=verbose,
         cleanup=cleanup,
         cleanup_model=cleanup_model,
+        crop_figures=crop_figures,
+        url_guard_enabled=url_guard_enabled,
     )
 
     stats = vision_first.convert(input_pdf, output_dir, provider, opts)
