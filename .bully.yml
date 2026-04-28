@@ -1,0 +1,28 @@
+schema_version: 1
+
+skip:
+  - ".venv/**"
+  - "**/__pycache__/**"
+  - ".output/**"
+  - "output/**"
+  - ".input/**"
+  - ".pytest_cache/**"
+  - ".ruff_cache/**"
+  - "build/**"
+  - "dist/**"
+  - "*.egg-info/**"
+
+rules:
+  ruff-check:
+    description: "Python code must pass `ruff check`."
+    engine: script
+    scope: ["*.py"]
+    severity: error
+    script: "ruff check --quiet {file}"
+
+  ruff-format:
+    description: "Python code should be formatted with `ruff format`."
+    engine: script
+    scope: ["*.py"]
+    severity: warning
+    script: "ruff format --check {file}"
