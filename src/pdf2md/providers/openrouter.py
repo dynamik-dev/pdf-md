@@ -95,48 +95,51 @@ def clean_text(
     return response.choices[0].message.content, response.usage.completion_tokens
 
 
+CLEAN_DOCUMENT_SYSTEM_PROMPT = (
+    "You are a Markdown cleaner. The user message contains Markdown that was "
+    "auto-extracted from a PDF page-by-page. Apply the readability "
+    "normalization below and return ONLY the cleaned Markdown — no preamble, "
+    "no commentary, no code fence, no echo of these instructions.\n\n"
+    "ALLOWED TRANSFORMATIONS:\n"
+    "- Fix LaTeX artifacts ($\\times$ → ✕, $\\checkmark$ → ✓). Never leave "
+    "`$...$` math mode in the output.\n"
+    "- Remove unnecessary backslash escapes (\\$50 → $50, \\+ → +, "
+    "\\*\\*bold\\*\\* → **bold**).\n"
+    "- Fix malformed pipe tables (mismatched column counts, mashed cells, "
+    "missing separator rows).\n"
+    "- Convert wide tables (more than 7 columns), comparison matrices, or "
+    "tables with mostly-blank cells / multi-level headers / long prose cells "
+    "into a series of `## <Item>` sections with bullet attributes. "
+    "Cardinality MUST be preserved — every record in the source becomes one "
+    "section in the output. Example target:\n"
+    "    ## Plan A\n"
+    "    - Price: $50/month\n"
+    "    - Data: 100 GB\n"
+    "    - Roaming: Canada and US\n"
+    "- Consolidate repeated page-header stamps — keep once per section.\n\n"
+    "EXPLICITLY DO NOT:\n"
+    "- Add `---` horizontal rules between sections.\n"
+    "- Add synthetic commentary, summaries, or section labels not derived "
+    "from visible content.\n"
+    "- Drop any number, price, date, percentage, code, URL, or image reference.\n"
+    "- Invent any new content, URL, or claim.\n"
+    "- Echo, restate, or include any part of these instructions in the output."
+)
+
+
 def clean_document(
     markdown: str, model: str, max_tokens: int,
 ) -> tuple[str, int, int]:
     """Restructure and normalize per-page markdown into a coherent document.
 
     Returns (cleaned_markdown, input_tokens, output_tokens)."""
-    prompt = (
-        "This Markdown was auto-extracted from a PDF page-by-page. Apply the "
-        "following readability normalization. Preserve every fact.\n\n"
-        "ALLOWED TRANSFORMATIONS:\n"
-        "- Fix LaTeX artifacts ($\\times$ → ✕, $\\checkmark$ → ✓). Never leave "
-        "  `$...$` math mode in the output.\n"
-        "- Remove unnecessary backslash escapes (\\$50 → $50, \\+ → +, "
-        "  \\*\\*bold\\*\\* → **bold**).\n"
-        "- Fix malformed pipe tables (mismatched column counts, mashed cells, "
-        "  missing separator rows).\n"
-        "- Convert wide tables (more than 7 columns), comparison matrices, or "
-        "  tables with mostly-blank cells / multi-level headers / long prose "
-        "  cells into a series of `## <Item>` sections with bullet attributes. "
-        "  Cardinality MUST be preserved — every record in the source becomes "
-        "  one section in the output. Example target:\n"
-        "    ## Plan A\n"
-        "    - Price: $50/month\n"
-        "    - Data: 100 GB\n"
-        "    - Roaming: Canada and US\n"
-        "- Consolidate repeated page-header stamps (e.g. 'Internal Use Only - "
-        "  TELUS Confidential' appearing on every page) — keep once per section.\n\n"
-        "EXPLICITLY DO NOT:\n"
-        "- Add `---` horizontal rules between sections.\n"
-        "- Add synthetic commentary, summaries, or section labels not derived "
-        "  from visible content.\n"
-        "- Drop any number, price, date, percentage, code, URL, or image "
-        "  reference.\n"
-        "- Invent any new content, URL, or claim.\n\n"
-        "Return only the cleaned Markdown — no commentary, no preamble, no code fence.\n\n"
-        f"{markdown}"
-    )
-
     response = _client().chat.completions.create(
         model=model,
         max_tokens=max_tokens,
-        messages=[{"role": "user", "content": prompt}],
+        messages=[
+            {"role": "system", "content": CLEAN_DOCUMENT_SYSTEM_PROMPT},
+            {"role": "user", "content": markdown},
+        ],
     )
     usage = response.usage
     return (
